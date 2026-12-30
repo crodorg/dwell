@@ -1,0 +1,60 @@
+#!/bin/sh
+# Battery: MDI glyph per 10 % (charging set on AC). The % shows only while toggled (R).
+# L power profile (dmenu), M acpi details, R toggle %. Glyphs are octal UTF-8
+# bytes (PUA codepoints survive editors).
+show=${XDG_RUNTIME_DIR:?}/sbar/show-battery   # R toggles the value (reset at login)
+toggle() { if [ -e "$show" ]; then rm -f "$show"; else mkdir -p "${show%/*}" && : > "$show"; fi; }
+
+case $BLOCK_BUTTON in
+	1)	cur=$(powerprofilesctl get 2>/dev/null) || exit 0
+		pick=$(powerprofilesctl list | sed -n 's/^[* ]*\([a-z-]*\):$/\1/p' |
+			menu -i -c -l 5 -p "power ($cur)") && [ -n "$pick" ] &&
+			powerprofilesctl set "$pick" && notify-send -r 7333 power "profile: $pick" ;;
+	3)	toggle ;;
+	2)	notify-send "Battery" "$(acpi -bi)" ;;
+esac
+
+# AC state from sysfs: BAT*/status lags the plug by ~3 s ("Discharging" while
+# ACAD/online is already 1), and the acpi events fire inside that window.
+out=$(acpi -b 2>/dev/null | head -1) || exit 0
+[ -n "$out" ] || exit 0
+pct=${out#*, }; pct=${pct%%%*}
+ac=0
+for f in /sys/class/power_supply/AC*/online /sys/class/power_supply/ADP*/online; do
+	[ -r "$f" ] && read -r ac < "$f" && [ "$ac" = 1 ] && break
+done
+lvl=$(( (pct + 5) / 10 ))
+[ "$lvl" -gt 10 ] && lvl=10
+case $out in *Full*) [ "$ac" = 1 ] && lvl=10 ;; esac
+if [ "$ac" = 1 ]; then
+	# md-battery_charging_outline, _10 … _90, _100
+	case $lvl in
+	0) icon='\363\260\242\237' ;;
+	1) icon='\363\260\242\234' ;;
+	2) icon='\363\260\202\206' ;;
+	3) icon='\363\260\202\207' ;;
+	4) icon='\363\260\202\210' ;;
+	5) icon='\363\260\242\235' ;;
+	6) icon='\363\260\202\211' ;;
+	7) icon='\363\260\242\236' ;;
+	8) icon='\363\260\202\212' ;;
+	9) icon='\363\260\202\213' ;;
+	10) icon='\363\260\202\205' ;;
+	esac
+else
+	# md-battery_alert (<5 %), battery_10 … battery_90, battery (full)
+	case $lvl in
+	0) icon='\363\260\202\203' ;;
+	1) icon='\363\260\201\272' ;;
+	2) icon='\363\260\201\273' ;;
+	3) icon='\363\260\201\274' ;;
+	4) icon='\363\260\201\275' ;;
+	5) icon='\363\260\201\276' ;;
+	6) icon='\363\260\201\277' ;;
+	7) icon='\363\260\202\200' ;;
+	8) icon='\363\260\202\201' ;;
+	9) icon='\363\260\202\202' ;;
+	10) icon='\363\260\201\271' ;;
+	esac
+fi
+[ -e "$show" ] && printf "$icon"' %s%%\n' "$pct" || printf "$icon"'\n'

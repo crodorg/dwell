@@ -1,0 +1,46 @@
+#!/bin/sh
+# sbar timer block — shows countdown; fires mpv alert on expire
+
+TIMER_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/timer"
+MPV_PID_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/timer-mpv-pid"
+
+_alert_running() {
+	[ -f "$MPV_PID_FILE" ] && kill -0 "$(cat "$MPV_PID_FILE")" 2>/dev/null
+}
+
+_start_alert() {
+	command -v mpv >/dev/null || { notify-send -u critical timer "time is up"; return; }
+	mpv --volume=50 av://lavfi:sine=frequency=440 >/dev/null 2>&1 &
+	printf '%s' "$!" > "$MPV_PID_FILE"
+}
+
+_dismiss() {
+	[ -f "$MPV_PID_FILE" ] && kill "$(cat "$MPV_PID_FILE")" 2>/dev/null
+	rm -f "$TIMER_FILE" "$MPV_PID_FILE"
+}
+
+[ -f "$TIMER_FILE" ] || exit 0
+
+[ "$BLOCK_BUTTON" = "1" ] && { _dismiss; exit 0; }
+
+content=$(cat "$TIMER_FILE")
+
+if [ "$content" = "DONE" ]; then
+	if _alert_running; then
+		printf '󰀠 DONE'
+	else
+		# mpv exited (user pressed Q) — auto-dismiss
+		rm -f "$TIMER_FILE" "$MPV_PID_FILE"
+	fi
+	exit 0
+fi
+
+remaining=$(( content - $(date +%s) ))
+
+if [ "$remaining" -le 0 ]; then
+	printf 'DONE' > "$TIMER_FILE"
+	_alert_running || _start_alert
+	printf '󰀠 DONE'
+else
+	printf '󰔛 %d:%02d' $(( remaining / 60 )) $(( remaining % 60 ))
+fi

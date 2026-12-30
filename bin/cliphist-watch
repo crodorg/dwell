@@ -1,0 +1,63 @@
+#!/bin/sh
+# cliphist-watch — record the X clipboard on every change (clipnotify blocks on
+# XFixes SelectionNotify; without it, poll once a second); keep the last 100 text
+# clips in $XDG_DATA_HOME/cliphist ("preview<TAB>base64", newest first) and the
+# last 30 image clips as PNGs in $XDG_DATA_HOME/cliphist-img/. dmenu-cliphist
+# reads both.
+
+umask 077   # clips can be private
+dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+hist="$dir/cliphist"
+imgdir="$dir/cliphist-img"
+mkdir -p "$dir" "$imgdir"
+touch "$hist"
+chmod 700 "$imgdir"
+tab=$(printf '\t')
+
+last=''
+lastimg=''
+
+preview() {
+	tr '\n' ' ' |
+	sed 's/[[:space:]][[:space:]]*/ /g' |
+	cut -c1-120
+}
+
+while :; do
+	targets=$(xclip -o -selection clipboard -t TARGETS 2>/dev/null || true)
+	case "$targets" in
+	*x-kde-passwordManagerHint*) ;;   # a password manager says: do not keep this
+	*image/png*)
+		# image clip: dedupe by content hash, keep the 30 newest
+		sum=$(xclip -o -selection clipboard -t image/png 2>/dev/null | cksum | cut -d' ' -f1)
+		if [ -n "$sum" ] && [ "$sum" != "$lastimg" ]; then
+			lastimg=$sum
+			f="$imgdir/$sum.png"
+			[ -f "$f" ] || xclip -o -selection clipboard -t image/png > "$f" 2>/dev/null
+			touch "$f"
+			ls -t "$imgdir"/*.png 2>/dev/null | tail -n +31 | xargs -r rm -f
+		fi
+		;;
+	*)
+		cur=$(xclip -o -selection clipboard 2>/dev/null || true)
+		# text only: skip binary / invalid UTF-8 (a raw PNG once landed here and
+		# crashed dmenu with BadLength) and anything with control chars
+		if [ -n "$cur" ] && [ "$cur" != "$last" ] &&
+		   printf '%s' "$cur" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 &&
+		   ! printf '%s' "$cur" | tr -d '\n\t' | grep -q '[[:cntrl:]]'; then
+			last=$cur
+			enc=$(printf '%s' "$cur" | base64 | tr -d '\n')
+			line="$(printf '%s' "$cur" | preview)$tab$enc"
+
+			tmp=$(mktemp)
+			{
+				printf '%s\n' "$line"
+				cat "$hist"
+			} | awk -F '\t' 'NR == 1 { e = $2; print; next } $2 != e && ++n < 100' > "$tmp" &&
+				mv "$tmp" "$hist"   # the clip never goes through argv: a big one does not fit
+		fi
+		;;
+	esac
+
+	clipnotify -s clipboard 2>/dev/null || sleep 1
+done

@@ -1,0 +1,6 @@
+*.o
+/dwm/dwm
+/dwm/config.h
+/dmenu/dmenu
+/dmenu/stest
+/dmenu/config.h

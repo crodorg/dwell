@@ -1,0 +1,85 @@
+#!/bin/sh
+# dmenu-keys — keybinding cheat sheet (Alt+?). One searchable list across dwm,
+# the Alt+p palette and tmux. Rows: APP  CHORD  LABEL.
+# Picking a dwm row replays the chord (xdotool); a palette row runs the entry;
+# the rest are informational. Labels come from the configs themselves:
+#   dwm   /* label */ comment on a keys[] line (else the function + argument)
+#   tmux  trailing "# label" on a bind line (else the command)
+
+dwm="${XDG_DATA_HOME:-$HOME/.local/share}/dwell/config.h"   # make scripts copies it
+tmux="$HOME/.tmux.conf"
+palette="$HOME/.local/bin/palette"
+
+row() { printf '%-6s %-26s %s\n' "$1" "$2" "$3"; }
+
+dwm_chord() {  # "MODKEY|ShiftMask" "XK_r" -> alt+shift+r
+	m=$(printf '%s' "$1" | sed 's/MODKEY/alt/; s/ShiftMask/shift/; s/ControlMask/ctrl/; s/|/+/g; s/^0$//')
+	k=${2#XK_}; k=${k#XF86XK_}
+	[ -n "$m" ] && printf '%s+%s' "$m" "$k" || printf '%s' "$k"
+}
+
+rows=$(
+	# dwm — every keys[] line, labelled or not
+	sed -n '/^static const Key keys\[\]/,/^};/p' "$dwm" |
+	sed -n 's/^[[:space:]]*{[[:space:]]*\([A-Za-z0|]*\),[[:space:]]*\(X[A-Za-z0-9_]*\),[[:space:]]*\([a-z]*\),[[:space:]]*\(.*\)}[[:space:]]*,\(.*\)$/\1\t\2\t\3\t\4\t\5/p' |
+	while IFS="$(printf '\t')" read -r mods key fn arg tail; do
+		label=$(printf '%s' "$tail" | sed -n 's|.*/\* \(.*\) \*/.*|\1|p')
+		if [ -z "$label" ]; then
+			case "$arg" in
+				SHCMD*) label=$(printf '%s' "$arg" | sed 's/^SHCMD("\(.*\)")[[:space:]]*$/\1/') ;;
+				*)       label="$fn $(printf '%s' "$arg" | sed 's/[{}]//g; s/^ *//; s/ *$//')" ;;
+			esac
+		fi
+		row dwm "$(dwm_chord "$mods" "$key")" "$label"
+	done
+	row dwm 'alt+1..9' 'view tag'
+	row dwm 'alt+shift+1..9' 'move window to tag'
+	row dwm 'alt+ctrl+1..9' 'toggle tag view'
+	row dwm 'alt+ctrl+shift+1..9' 'toggle window tag'
+
+	# palette (Alt+p hub), recursive
+	find "$palette" -type f -perm -u+x | sort | while read -r f; do
+		rel=${f#"$palette"/}
+		label=$(sed -n '2,5{s/^# label:[[:space:]]*//p;}' "$f" | head -n 1)
+		row hub "alt+p → $rel" "${label:-$rel}"
+	done
+
+	# tmux — bind lines
+	grep '^bind ' "$tmux" 2>/dev/null | grep -v 'Mouse\|Click' |
+	while read -r _ rest; do
+		table=prefix; key=
+		set -f; set -- $rest; set +f
+		while [ $# -gt 0 ]; do
+			case "$1" in
+				-r) shift ;;
+				-n) table=root; shift ;;
+				-T) table=$2; shift 2 ;;
+				*)  key=$1; shift; break ;;
+			esac
+		done
+		cmd="$*"
+		label=$(printf '%s' "$cmd" | sed -n 's/.*[[:space:]]#[[:space:]]\{1,\}\(.*\)$/\1/p')
+		[ -n "$label" ] || label=$(printf '%s' "$cmd" | sed 's/[[:space:]]#[[:space:]].*$//' | cut -c1-70)
+		case "$table" in
+			prefix) chord="prefix $key" ;;
+			root)   chord="$key" ;;
+			*)      chord="$table: $key" ;;
+		esac
+		row tmux "$chord" "$label"
+	done
+
+)
+
+pick=$(printf '%s\n' "$rows" | menu -i -c -l 30 -p keys) || exit 0
+app=${pick%% *}
+rest=${pick#* }; rest=$(printf '%s' "$rest" | sed 's/^ *//')
+chord=${rest%% *}
+case "$app" in
+	hub)   # "alt+p → rel  label" → run the palette entry
+		rel=$(printf '%s' "$rest" | sed 's/^alt+p → \([^ ]*\).*/\1/')
+		exec "$palette/$rel" ;;
+	dwm)
+		case "$chord" in *..9*) exit 0 ;; esac
+		exec xdotool key --clearmodifiers "$chord" ;;
+	*)     exit 0 ;;
+esac

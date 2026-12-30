@@ -1,0 +1,3 @@
+#!/bin/sh
+# dmenu shim: scripts call `menu` with dmenu flags.
+exec dmenu "$@"

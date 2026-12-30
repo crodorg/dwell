@@ -1,0 +1,27 @@
+# Rules that sbar and its scripts count on. Add them to your dunstrc.
+
+# do not disturb (`dnd`): nothing shows but critical notes, the volume and the music card.
+# Later rules win.
+[dnd]
+    appname = "*"
+    skip_display = yes
+    enabled = false
+
+[dnd-critical]
+    msg_urgency = critical
+    skip_display = no
+
+# the volume popup (bin/osd): one note with a bar, replaced in place
+[osd]
+    appname = osd
+    format = "%s"
+    timeout = 1
+    skip_display = no
+
+# the now-playing card (click the note in the bar): a large cover
+[sbar-music]
+    appname = sbar-music
+    min_icon_size = 96
+    max_icon_size = 160
+    timeout = 8
+    skip_display = no

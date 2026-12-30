@@ -1,0 +1,105 @@
+#!/bin/sh
+
+store="${PASSWORD_STORE_DIR:-$HOME/.password-store}"
+[ -d "$store" ] || exit 1
+
+# Save the window you were on before menu pops up.
+target_win=$(xdotool getactivewindow 2>/dev/null || true)
+
+entry=$(
+	cd "$store" &&
+	find . -type f -name '*.gpg' |
+		sed 's#^\./##; s#\.gpg$##' |
+		sort |
+		dmenu -i -l 20 -p "pass"
+) || exit 0
+
+[ -n "$entry" ] || exit 0
+
+passdata=$(pass show "$entry" 2>/dev/null) || exit 1
+
+# The OTP row shows only when the entry holds an otpauth:// line.
+actions="󰌆 type password
+󰀄 type username
+󰀋 type username<Tab>password"
+printf '%s\n' "$passdata" | grep -q '^otpauth://' &&
+	actions="$actions
+󰦯 type OTP code"
+actions="$actions
+󰝮 generate password
+󰏫 edit entry"
+
+action=$(
+	printf '%s\n' "$actions" |
+	dmenu -c -i -l "$(printf '%s\n' "$actions" | wc -l)" -p "$entry"
+) || exit 0
+action=${action#* }
+
+password=$(printf '%s\n' "$passdata" | sed -n '1p')
+username=$(
+	printf '%s\n' "$passdata" |
+	awk -F': *' '
+		/^(user|username|login):/ { print $2; exit }
+	'
+)
+
+# type TEXT: through stdin, so no password shows in the process list
+type_() { printf '%s' "$1" | xdotool type --clearmodifiers --delay 10 --file -; }
+
+# Refocus original window before typing.
+[ -n "$target_win" ] && xdotool windowactivate "$target_win" 2>/dev/null
+sleep 0.15
+
+case "$action" in
+	"type password")
+		[ -n "$password" ] || exit 1
+		type_ "$password"
+		;;
+
+	"type username")
+		[ -n "$username" ] || {
+			notify-send "pass" "No username field found for $entry"
+			exit 1
+		}
+		type_ "$username"
+		;;
+
+	"type username<Tab>password")
+		[ -n "$username" ] || {
+			notify-send "pass" "No username field found for $entry"
+			exit 1
+		}
+		[ -n "$password" ] || exit 1
+		type_ "$username"
+		xdotool key --clearmodifiers Tab
+		type_ "$password"
+		;;
+
+	"type OTP code")
+		code=$(pass otp "$entry" 2>/dev/null) || {
+			notify-send "pass" "No OTP secret for $entry"
+			exit 1
+		}
+		type_ "$code"
+		;;
+
+	"generate password")
+		length=$(printf '%s\n' 20 16 24 32 | menu -p "length") || exit 0
+		[ -n "$length" ] || exit 0
+		case "$length" in
+			*[!0-9]*) notify-send "pass" "Invalid length: $length"; exit 1 ;;
+		esac
+		symtype=$(printf '%s\n' "with symbols" "no symbols" | menu -p "type") || exit 0
+		confirm=$(printf '%s\n' "yes" "no" | menu -p "generate for $entry?") || exit 0
+		[ "$confirm" = "yes" ] || exit 0
+		case "$symtype" in
+			"no symbols") pass generate --in-place --no-symbols "$entry" "$length" ;;
+			*)            pass generate --in-place "$entry" "$length" ;;
+		esac
+		notify-send "pass" "New password generated for $entry"
+		;;
+
+	"edit entry")
+		exec tmux-open pass pass edit "$entry"   # a window in tmux `main`
+		;;
+esac

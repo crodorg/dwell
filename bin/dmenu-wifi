@@ -1,0 +1,172 @@
+#!/bin/sh
+# dmenu-wifi — iwd front end. One list: ● connected, ✓ known, security, signal bars.
+# New network: passphrase typed in dmenu. Extras: disconnect, hidden network,
+# known networks (forget / autoconnect / share), wifi power, rescan. dunst notifications.
+# A new network's passphrase goes to pass as wifi/<ssid> once it connects; `share as QR`
+# reads it back (iwd's own copy is root-only) and shows a WIFI: code for the phone camera;
+# `show passphrase` shows it in dmenu, Enter copies it.
+# Order: the ● connected network, the actions, then the other networks. The menu opens at once
+# (dmenu -S) on iwd's cached list; networks a fresh scan finds are appended.
+# `ⓘ details` / `dmenu-wifi details` (sb-wifi M) = one note on the link: signal, band, rate, IP, uptime.
+for d in /sys/class/net/*/phy80211; do
+	[ -e "$d" ] || continue
+	dev=${d%/phy80211}; dev=${dev##*/}; break
+done
+[ -n "$dev" ] || { notify-send wifi "no wireless interface"; exit 0; }
+command -v iwctl >/dev/null || { notify-send wifi "iwctl not installed"; exit 0; }
+
+note() { notify-send -r 7332 wifi "$*"; }
+m() { menu -i -c -l 14 "$@"; }
+# iwctl output: dim (unlit) signal stars removed first, then all colour codes
+iw() { iwctl "$@" 2>/dev/null | sed 's/\x1b\[1;90m\**\x1b\[0m//; s/\x1b\[[0-9;]*m//g'; }
+tbl() { iw "$@" | tail -n +5; }
+prop() { iw station "$dev" show | sed -n "s/^ *$1 \{2,\}//p" | sed 's/ *$//'; }
+powered() { iw device "$dev" show | grep -q "Powered *on"; }
+known() { tbl known-networks list | sed -n 's/^ *\(.*[^ ]\) \{2,\}\(psk\|open\|8021x\|wep\) .*/\1/p'; }
+name_of() { printf '%s' "$1" | sed 's/^. //; s/ \{2,\}.*//'; }
+entry() { printf 'wifi/%s' "$(printf '%s' "$1" | tr / _)"; }   # pass entry for an SSID
+ktype() { tbl known-networks list | sed -n 's/^ *\(.*[^ ]\) \{2,\}\(psk\|open\|8021x\|wep\) .*/\1\x1f\2/p' |
+	awk -F '\037' -v n="$1" '$1 == n { print $2; exit }'; }
+esc() { printf '%s' "$1" | sed 's/[\\;,:"]/\\&/g'; }   # WIFI: field escaping
+bars() { case $1 in 1) echo "▂···";; 2) echo "▂▄··";; 3) echo "▂▄▆·";; 4) echo "▂▄▆█";; *) echo "····";; esac; }
+
+rows() {  # "mark name   sec bars known"
+	k=$(known)
+	tbl station "$dev" get-networks |
+	sed -n 's/^ *\(>\{0,1\}\) *\(.*[^ ]\) \{2,\}\(psk\|open\|8021x\|wep\) \{2,\}\(\**\).*$/\1\x1f\2\x1f\3\x1f\4/p' |
+	while IFS="$(printf '\037')" read -r mark name sec sig; do
+		[ -n "$mark" ] && mark="●" || mark=" "
+		printf '%s\n' "$k" | grep -qxF "$name" && kn="known" || kn=""
+		printf '%s %-28s   %-5s %s %s\n' "$mark" "$name" "$sec" "$(bars ${#sig})" "$kn"
+	done
+}
+
+wait_ip() {  # name — wait ≤6s for dhcp
+	i=0; while [ $i -lt 24 ]; do ip=$(prop "IPv4 address"); [ -n "$ip" ] && break; sleep 0.25; i=$((i + 1)); done
+	note "connected to $1${ip:+ — $ip}"
+}
+connect() {  # name [hidden]
+	name=$1; was_known=$(known | grep -cxF "$name"); cmd=connect${2:+-hidden}
+	pass=; set --
+	if [ "$was_known" = 0 ] && [ "$sec" != open ]; then
+		pass=$(printf '' | m -p "passphrase for $name") || return
+		[ -n "$pass" ] && set -- --passphrase "$pass"
+	fi
+	note "connecting to $name…"
+	if iwctl "$@" station "$dev" "$cmd" "$name" >/dev/null 2>&1 && [ "$(prop State)" = connected ]; then
+		wait_ip "$name"
+		if [ -n "$pass" ] && ! printf '%s\n' "$pass" | command pass insert -m -f "$(entry "$name")" >/dev/null 2>&1; then
+			note "$name: passphrase not saved to pass"
+		fi
+	else
+		note "failed: $name (wrong passphrase?)"
+		[ "$was_known" = 0 ] && iwctl known-networks "$name" forget >/dev/null 2>&1
+	fi
+}
+hidden() {
+	name=$(printf '' | m -p "hidden network name") || return
+	[ -n "$name" ] || return
+	sec=psk; connect "$name" hidden
+}
+manage() {
+	name=$(known | m -p "known networks") || return
+	auto=$(iw known-networks "$name" show | sed -n 's/^ *AutoConnect \{2,\}//p' | sed 's/ *$//')
+	[ "$auto" = yes ] && a="autoconnect off" || a="autoconnect on"
+	act=$(printf '%s\n' "forget" "$a" "share as QR" "show passphrase" | m -p "$name") || return
+	case "$act" in
+		forget) iwctl known-networks "$name" forget >/dev/null 2>&1 && note "forgot $name" || note "forget failed: $name" ;;
+		*off)   iwctl known-networks "$name" set-property AutoConnect no  >/dev/null 2>&1 && note "$name: autoconnect off" || note "failed" ;;
+		share*) share "$name" ;;
+		show*)  reveal "$name" ;;
+		*on)    iwctl known-networks "$name" set-property AutoConnect yes >/dev/null 2>&1 && note "$name: autoconnect on"  || note "failed" ;;
+	esac
+}
+secret() {  # name — its passphrase from pass (first line), else a note and nothing
+	p=$(command pass show "$(entry "$1")" 2>/dev/null | head -n 1)
+	[ -n "$p" ] || note "$1: no passphrase in pass ($(entry "$1"))" >&2
+	printf '%s' "$p"
+}
+reveal() {  # name — passphrase shown as the one dmenu row; Enter copies it
+	[ "$(ktype "$1")" = open ] && { note "$1: open network, no passphrase"; return; }
+	p=$(secret "$1"); [ -n "$p" ] || return
+	printf '%s\n' "$p" | m -p "$1 passphrase (Enter copies)" >/dev/null || return
+	printf '%s' "$p" | xclip -selection clipboard && note "$1: passphrase copied"
+}
+share() {  # name — WIFI: QR code (open, or psk with its passphrase in pass)
+	t=$(ktype "$1")
+	case $t in
+	open) printf 'WIFI:T:nopass;S:%s;;' "$(esc "$1")" | qr ;;
+	psk)  p=$(secret "$1"); [ -n "$p" ] || return
+	      printf 'WIFI:T:WPA;S:%s;P:%s;;' "$(esc "$1")" "$(esc "$p")" | qr ;;
+	*)    note "$1: can't share a ${t:-unknown} network as QR" ;;
+	esac
+}
+
+mbit() { [ -n "$1" ] && echo "$(( ${1%% *} / 1000 )) Mbit/s" || echo "? Mbit/s"; }   # "144400 Kbit/s"
+details() {  # one note on the current link
+	powered || { note "wifi off"; return; }
+	s=$(iw station "$dev" show)
+	p() { printf '%s\n' "$s" | sed -n "s/^ *$1 \{2,\}//p" | sed 's/ *$//'; }
+	ssid=$(p "Connected network")
+	[ -n "$ssid" ] || { note "not connected ($(p State))"; return; }
+	rssi=$(p RSSI); rssi=${rssi% dBm}; avg=$(p AverageRSSI); avg=${avg% dBm}
+	if   [ "${rssi:-0}" -ge -60 ]; then q=strong    # the sb-wifi icon steps
+	elif [ "$rssi" -ge -70 ]; then q=good
+	elif [ "$rssi" -ge -80 ]; then q=fair
+	else q=weak
+	fi
+	f=$(p Frequency)
+	if [ "${f:-0}" -lt 3000 ]; then band="2.4 GHz"; elif [ "$f" -lt 5925 ]; then band="5 GHz"; else band="6 GHz"; fi
+	up=$(p ConnectedTime); up=${up% s}; up=${up:-0}
+	gw=$(ip -4 route show default dev "$dev" 2>/dev/null | awk '{print $3; exit}')
+	note "$ssid · $(p Security)
+signal $rssi dBm (avg $avg) · $q
+$band · ch $(p Channel) · $(p RxMode)
+↓ $(mbit "$(p RxBitrate)") · ↑ $(mbit "$(p TxBitrate)")
+$(p 'IPv4 address')${gw:+ via $gw}
+up $((up / 3600))h $((up % 3600 / 60))m"
+}
+
+produce() {  # menu input: cached networks + actions now, then what a fresh scan adds
+	list=$(rows); cur=$(prop "Connected network")
+	printf '%s\n' "$list" | grep '^●'
+	[ -n "$cur" ] && printf '%s\n' "ⓘ details" "▦ share ($cur) as QR" "✷ show ($cur) passphrase" "✕ disconnect ($cur)"
+	printf '%s\n' "↻ rescan" "⌕ hidden network…" "☰ known networks…" "⏻ wifi off"
+	printf '%s\n' "$list" | grep -v -e '^●' -e '^$'
+	seen=$(printf '%s\n' "$list" | sed 's/^. //; s/ \{2,\}.*//')
+	iwctl station "$dev" scan >/dev/null 2>&1
+	i=0; sleep 0.5
+	while [ $i -lt 40 ] && [ "$(prop Scanning)" = yes ]; do sleep 0.25; i=$((i + 1)); done
+	rows | while IFS= read -r l; do
+		printf '%s\n' "$seen" | grep -qxF "$(name_of "$l")" || printf '%s\n' "$l"
+	done
+}
+[ "$1" = produce ] && { produce; exit 0; }
+[ "$1" = details ] && { details; exit 0; }
+
+if powered; then
+	# producer in its own session: killing the group on pick ends it at once
+	fifo=${XDG_RUNTIME_DIR:?}/dmenu-wifi.$$
+	mkfifo "$fifo" || exit 1
+	setsid "$0" produce > "$fifo" & pp=$!
+	pick=$(m -S -p "wifi ($dev)" < "$fifo"); rc=$?
+	kill -- "-$pp" 2>/dev/null; rm -f "$fifo"
+	[ "$rc" = 0 ] || exit 0
+else
+	pick=$(echo "⏻ wifi on" | m -p "wifi ($dev)") || exit 0
+fi
+case "$pick" in
+	*"wifi on")  iwctl device "$dev" set-property Powered on  >/dev/null 2>&1; note "wifi on";  sleep 1; exec "$0" ;;
+	*"wifi off") iwctl device "$dev" set-property Powered off >/dev/null 2>&1; note "wifi off" ;;
+	*"rescan")   exec "$0" ;;
+	"ⓘ details") details ;;
+	*"hidden network"*) hidden ;;
+	*"known networks"*) manage ;;
+	"▦ share ("*) share "$(prop "Connected network")" ;;
+	"✷ show ("*)  reveal "$(prop "Connected network")" ;;
+	*"disconnect"*) cur=$(prop "Connected network"); iwctl station "$dev" disconnect >/dev/null 2>&1 && note "disconnected from $cur" ;;
+	"●"*) ;;
+	*)  name=$(name_of "$pick"); sec=${pick#*   }; sec=${sec#"${sec%%[! ]*}"}; sec=${sec%% *}
+	    connect "$name" ;;
+esac
+sbar refresh wifi 2>/dev/null

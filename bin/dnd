@@ -1,0 +1,16 @@
+#!/bin/sh
+# dnd [on|off|toggle] — do not disturb (default: toggle). The dunstrc rule [dnd] shows
+# nothing but critical notes, the osd and the music card; flag dnd puts 󰂛 in the bar
+# (sb-flags).
+case ${1:-toggle} in
+on) dunstctl rule dnd enable ;;
+off) dunstctl rule dnd disable ;;
+toggle) dunstctl rule dnd toggle ;;
+*) echo "usage: dnd [on|off|toggle]" >&2; exit 2 ;;
+esac || exit 1
+if dunstctl rules --json | jq -e '.data[0][] | select(.name.data == "dnd") | .enabled.data' >/dev/null; then
+	flag set dnd; s='󰂛 do not disturb: on'
+else
+	flag clear dnd; s='󰂚 do not disturb: off'
+fi
+notify-send -a osd -h string:x-dunst-stack-tag:dnd "$s"

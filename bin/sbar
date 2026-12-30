@@ -1,0 +1,321 @@
+#!/bin/sh
+# sbar — event-driven status bar.
+#   sbar                 daemon: renders sb-* blocks into the root window name
+#   sbar refresh NAME…   re-render blocks (or `all`)
+#   sbar click BYTE BTN  dwm (statusclick) hands over a bar click: runs the
+#                        block's sb-* with BLOCK_BUTTON=BTN, then refreshes it
+#   sbar emit-KIND PID   internal: one event source, spawned by the daemon
+# Emitters block on their producer and push block names into $rt/sbar.fifo
+# (builtin write on inherited fd 3, no fork). The daemon reads names, runs the
+# formatter, and calls xsetroot only when the text changed. Nothing polls
+# except the ticker (clock, stats every 10 s, battery/flags every 60 s, torrent
+# every 10 s while transmission runs).
+# The x emitter ends the daemon with its X server (the runtime dir, pidfile
+# and FIFO included, is wiped on logout — a survivor would fight the next bar).
+
+rt=${XDG_RUNTIME_DIR:?}
+fifo=$rt/sbar.fifo
+pidfile=$rt/sbar.pid
+SB=$HOME/.local/bin/statusbar
+cache=${XDG_CACHE_HOME:-$HOME/.cache}
+blocks="flags music mail torrent kb timer pomodoro stats bluetooth eth wifi volume battery timedate"
+# a block whose formatter this host lacks is dropped. Every
+# invocation filters the same way, so `sbar click` maps bytes as the daemon drew them.
+b=; for n in $blocks; do [ -x "$SB/sb-$n" ] && b="$b $n"; done; blocks=${b# }
+self=$0
+case $self in */*) ;; *) self=$(command -v -- "$self") ;; esac
+
+has_bt() { set -- /sys/class/bluetooth/hci*; [ -e "$1" ]; }
+has_wifi() { set -- /sys/class/net/*/phy80211; [ -e "$1" ] && command -v iwctl >/dev/null 2>&1; }
+has_bat() { set -- /sys/class/power_supply/BAT*; [ -e "$1" ]; }
+# Each block's text starts with one marker byte: its 1-based position in $blocks,
+# skipping 0x09/0x0a (tab, newline). dwm strips the bytes and maps a click to one.
+sigbyte() { [ "$1" -ge 9 ] && echo $(($1 + 2)) || echo "$1"; }
+timer_running() { [ -e "$cache/timer" ] || [ -e "$cache/pomodoro" ]; }
+torrent_up() {  # builtins only (ticker); transmission writes the pid without a newline
+	tp=
+	{ read -r tp || [ -n "$tp" ]; } 2>/dev/null <"$rt/transmission.pid" && kill -0 "$tp" 2>/dev/null
+}
+
+# ---- refresh ---------------------------------------------------------------
+refresh() {
+	[ -p "$fifo" ] || exit 0
+	[ "$1" = all ] && set -- $blocks
+	for n; do
+		# a child opens the FIFO so a reader-less open is bounded by timeout
+		timeout 1 sh -c 'printf "%s\n" "$1" > "$2"' _ "$n" "$fifo"
+	done
+}
+
+# ---- click ------------------------------------------------------------------
+click() {  # click BYTE BTN
+	i=0
+	for n in $blocks; do
+		i=$((i + 1))
+		[ "$(sigbyte $i)" = "$1" ] || continue
+		BLOCK_BUTTON=$2 "$SB/sb-$n" >/dev/null 2>&1
+		refresh "$n"
+		exit 0
+	done
+	exit 1
+}
+
+# ---- emitters --------------------------------------------------------------
+push() { printf '%s\n' "$@" >&3; }
+alive() { kill -0 "$d" 2>/dev/null; }
+
+prod_bt() { sleep infinity | stdbuf -oL bluetoothctl | sed -u 's/\x1b\[[0-9;]*[A-Za-z]//g'; }
+cons_bt() {
+	push bluetooth
+	while IFS= read -r l; do
+		alive || exit
+		case $l in *Connected:*|*Powered:*) push bluetooth ;; esac
+	done
+}
+
+prod_acpi() { stdbuf -oL acpi_listen; }  # acpid's socket is world-readable
+cons_acpi() {
+	push battery
+	while IFS= read -r l; do
+		alive || exit
+		# not battery*: some laptops notify on every _BST change (~1/s while
+		# the current moves); the 60 s tick covers the percent
+		case $l in ac_adapter*) push battery ;; esac
+	done
+}
+
+prod_iw() { stdbuf -oL iw event; }
+cons_iw() {
+	push wifi
+	while IFS= read -r l; do
+		alive || exit
+		case $l in *connected*|*roam*) push wifi ;; esac
+	done
+}
+
+prod_pa() { pactl subscribe; }
+cons_pa() {
+	push volume flags
+	while IFS= read -r l; do
+		alive || exit
+		case $l in
+		*" on sink #"*) push volume ;;
+		*" on source #"*) push flags ;;
+		*"on server"*) push volume flags ;;
+		esac
+	done
+}
+
+prod_ino() {
+	set -- "$rt/flags"
+	for p in $(awk '/^Path/ { gsub(/~/, ENVIRON["HOME"], $2); print $2 }' \
+		"${XDG_CONFIG_HOME:-$HOME/.config}/isyncrc" 2>/dev/null); do
+		[ -d "${p}INBOX/new" ] && set -- "$@" "${p}INBOX/new"
+	done
+	stdbuf -oL inotifywait -q -m -e create,delete,moved_to,moved_from,close_write \
+		--format %w%f \
+		--include '/flags/|/INBOX/new/' \
+		"$@"
+}
+cons_ino() {
+	push flags mail
+	while IFS= read -r l; do
+		alive || exit
+		case $l in */INBOX/new/*) push mail ;; *) push flags ;; esac
+	done
+}
+
+# link: cable/wg up-down; address: a DHCP lease gained or lost (eth, wifi alert)
+prod_ip() { stdbuf -oL ip monitor link address; }
+cons_ip() {
+	push flags eth
+	while IFS= read -r l; do
+		alive || exit
+		case $l in
+		*wg*) push flags ;;
+		*docker*|*veth*|*tailscale*|*" lo "*) ;;
+		*) push eth; has_wifi && push wifi ;;
+		esac
+	done
+}
+
+prod_music() { playerctl -a -F metadata --format '{{status}} {{artist}} {{title}}'; }
+cons_music() {
+	push music
+	while IFS= read -r l; do
+		alive || exit
+		push music
+	done
+}
+
+# holds an X connection; exits when the server dies. It also finds the patched dwm
+# (root _DWM_STATUSCLICK = 1): dwm starts after sbar in .xinitrc, and `xprop -spy` drops
+# a name whose atom does not exist yet ("no such atom"), so the consumer checks once per
+# WM_NAME change until dwm is up — a few forks at login, none after.
+prod_x() { xprop -spy -root WM_NAME; }
+cons_x() {
+	found=
+	while IFS= read -r l; do
+		alive || exit
+		[ -n "$found" ] && continue
+		case $(xprop -root _DWM_STATUSCLICK 2>/dev/null) in
+		*"= 1") push marks; found=1 ;;
+		esac
+	done
+	push quit
+}
+
+emit() {  # emit KIND — restart the producer with backoff while the daemon lives
+	n=1
+	while alive; do
+		"prod_$1" 2>/dev/null | "cons_$1"
+		sleep $n
+		[ $n -lt 5 ] && n=$((n * 2))
+	done
+}
+
+emit_tick() {  # USR1 (daemon kick) cuts the sleep short; mode changes are reported
+	trap : USR1
+	has_bat && bat=1 || bat=0
+	has_wifi && wifi=1 || wifi=0
+	lm=-1 ls=0 lb=0 lt=0 mode=slow
+	while alive; do
+		set -- $(date '+%s %M %S')
+		t=$1 m=${2#0} s=${3#0}
+		[ "$m" != "$lm" ] && { push timedate; lm=$m; }
+		[ $((t - ls)) -ge 10 ] && { push stats; [ $wifi = 1 ] && push wifi; ls=$t; }  # RSSI: iw events only fire on connect/roam
+		if torrent_up; then  # rate + counts; once more after a crash to hide the block
+			[ $((t - lt)) -ge 10 ] && { push torrent; lt=$t; }
+		elif [ $lt != 0 ]; then
+			push torrent; lt=0
+		fi
+		if [ $((t - lb)) -ge 60 ]; then
+			push flags eth
+			[ $bat = 1 ] && push battery
+			lb=$t
+		fi
+		if timer_running; then
+			[ $mode = slow ] && { push fast; mode=fast; }
+			[ -e "$cache/timer" ] && push timer
+			[ -e "$cache/pomodoro" ] && push pomodoro
+			w=1
+		else
+			[ $mode = fast ] && { push slow; mode=slow; }
+			w=$((60 - s))
+			[ $w -gt 10 ] && w=10
+		fi
+		sleep $w & wait $!
+	done
+}
+
+# ---- daemon ----------------------------------------------------------------
+pgs=
+pg_tick=
+fast=0
+last=
+
+spawn() {  # spawn KIND — own process group so cleanup can kill producer+consumer
+	setsid "$self" "emit-$1" "$$" </dev/null &
+	if [ "$1" = tick ]; then pg_tick=$!; else pgs="$pgs $!"; fi
+}
+
+cleanup() {
+	trap - HUP INT TERM EXIT
+	for pg in $pgs $pg_tick; do kill -- -"$pg" 2>/dev/null; done
+	# the runtime dir is wiped on logout: a successor may own these paths now
+	[ "$(cat "$pidfile" 2>/dev/null)" = "$$" ] && rm -f "$pidfile" "$fifo"
+	exit
+}
+
+render() {
+	case $1 in fast) fast=1; return ;; slow) fast=0; return ;; quit) cleanup ;; marks) marks; return ;; esac  # emitter reports
+	case " $blocks " in *" $1 "*) ;; *) return ;; esac
+	v=$(timeout 2 "$SB/sb-$1" 3<&- 2>/dev/null) || return  # failure: keep old text
+	case $1 in
+	flags) v_flags=$v ;;
+	music) v_music=$v ;;
+	mail) v_mail=$v ;;
+	torrent) v_torrent=$v ;;
+	kb) v_kb=$v ;;
+	timer) v_timer=$v ;;
+	pomodoro) v_pomodoro=$v ;;
+	stats) v_stats=$v ;;
+	bluetooth) v_bluetooth=$v ;;
+	eth) v_eth=$v ;;
+	wifi) v_wifi=$v ;;
+	volume) v_volume=$v ;;
+	battery) v_battery=$v ;;
+	timedate) v_timedate=$v ;;
+	esac
+	case $1 in
+	timer|pomodoro)  # ticker may be asleep up to 10 s: kick it into 1 s mode
+		if [ $fast = 0 ] && timer_running; then
+			kill -s USR1 -- -"$pg_tick" 2>/dev/null
+			fast=1
+		fi ;;
+	esac
+	compose
+}
+
+compose() {
+	text=
+	for n in $blocks; do  # hidden blocks (empty text) get no marker
+		eval "v=\$v_$n m=\$m_$n"
+		[ -n "$v" ] || continue
+		case $n$marked in
+		timedate1) text="$text $m$v" ;;  # a space off the screen edge; m starts with 0x1e: dwm centers the clock
+		*) text="$text${text:+  }$m$v" ;;
+		esac
+	done
+	[ "$text" = "$last" ] && return
+	xsetroot -name "$text" && last=$text
+}
+
+# Marker bytes, built once the x emitter reports a dwm that strips them (statusclick
+# patch): a stock dwm would draw them and run a font fallback lookup per byte.
+marks() {
+	[ -n "$marked" ] && return
+	i=0
+	for n in $blocks; do
+		i=$((i + 1))
+		eval "m_$n=\$(printf '\\$(printf %o "$(sigbyte $i)")')"
+	done
+	m_timedate=$(printf '\036')$m_timedate  # 0x1e: dwm draws what follows centered
+	marked=1
+	compose
+}
+
+daemon() {
+	[ -n "$DISPLAY" ] || { echo "sbar: no DISPLAY" >&2; exit 1; }
+	old=$(cat "$pidfile" 2>/dev/null)
+	if [ -n "$old" ] && [ "$(cat "/proc/$old/comm" 2>/dev/null)" = sbar ]; then
+		kill "$old" 2>/dev/null
+		i=0
+		while kill -0 "$old" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+	fi
+	mkdir -p "$rt/flags" "$rt/sbar"
+	rm -f "$fifo"
+	mkfifo -m 600 "$fifo" || exit 1
+	exec 3<>"$fifo"
+	echo $$ >"$pidfile"
+	trap cleanup HUP INT TERM EXIT
+	spawn x
+	has_bt && spawn bt
+	has_bat && [ -S /run/acpid.socket ] && spawn acpi
+	has_wifi && spawn iw
+	spawn pa
+	command -v inotifywait >/dev/null 2>&1 && spawn ino
+	spawn ip
+	spawn music
+	spawn tick
+	while IFS= read -r name <&3; do render "$name"; done
+}
+
+case $1 in
+refresh) shift; refresh "$@" ;;
+click) click "$2" "$3" ;;
+emit-tick) d=$2; emit_tick ;;
+emit-*) d=$2; emit "${1#emit-}" ;;
+'') daemon ;;
+*) echo "usage: sbar | sbar refresh NAME…|all | sbar click BYTE BTN" >&2; exit 2 ;;
+esac

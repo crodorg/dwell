@@ -1,0 +1,5 @@
+Palette: one executable per entry, first comment line "# label: shown name".
+A subdirectory is a submenu (shown as "name 󰅂", label from its README). 
+Rows sort by use (dmenu-launcher logs picks), ties A–Z; the root shows 10 rows.
+Optional lines: "# pin: top" (above the rest), "# host: NAME" (entry only on
+that hostname). Put the command's name in the label.

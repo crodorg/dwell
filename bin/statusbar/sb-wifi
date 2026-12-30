@@ -1,0 +1,56 @@
+#!/bin/sh
+# Wi-Fi (iwd): MDI strength glyph from RSSI; hidden without a wifi card or iwd.
+# Open/WEP network: the _lock_open twin (secure stays plain). Connected but no IPv4 or no
+# default route (DHCP failed): the _alert twin (wins over lock-open). L dmenu-wifi,
+# M details note (signal, band, rate, IP, uptime), shift+L radio on/off, R toggle SSID.
+show=${XDG_RUNTIME_DIR:?}/sbar/show-wifi   # R toggles the value (reset at login)
+toggle() { if [ -e "$show" ]; then rm -f "$show"; else mkdir -p "${show%/*}" && : > "$show"; fi; }
+
+dev=
+for d in /sys/class/net/*/phy80211; do
+	[ -e "$d" ] || continue
+	dev="${d%/phy80211}"
+	dev="${dev##*/}"
+	break
+done
+[ -n "$dev" ] || exit 0
+command -v iwctl >/dev/null 2>&1 || exit 0   # a wifi card without iwd: hide
+iw() { iwctl "$@" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'; }
+powered() { iw device "$dev" show | grep -q 'Powered *on'; }
+
+case $BLOCK_BUTTON in
+	1)	setsid -f dmenu-wifi >/dev/null 2>&1 ;;
+	2)	dmenu-wifi details ;;
+	6)	if powered; then v=off; else v=on; fi
+		iwctl device "$dev" set-property Powered $v >/dev/null 2>&1
+		notify-send -r 7332 wifi "wifi $v" ;;
+	3)	toggle ;;
+esac
+
+show_=$(iw station "$dev" show)
+ssid=$(printf '%s\n' "$show_" | sed -n 's/^ *Connected network \{2,\}//p' | sed 's/ *$//' | cut -c1-12)
+if [ -z "$ssid" ]; then
+	powered && printf '\363\260\244\257\n' || printf '\363\260\244\255\n'  # md-wifi_strength_outline / _off
+	exit 0
+fi
+rssi=$(printf '%s\n' "$show_" | sed -n 's/^ *RSSI \{2,\}\(-*[0-9]*\) dBm.*/\1/p')
+# md-wifi_strength_4/3/2/1
+if   [ -z "$rssi" ] || [ "$rssi" -ge -60 ]; then icon='\363\260\244\250'
+elif [ "$rssi" -ge -70 ]; then icon='\363\260\244\245'
+elif [ "$rssi" -ge -80 ]; then icon='\363\260\244\242'
+else                          icon='\363\260\244\237'
+fi
+sec=$(iw station "$dev" get-networks | sed -n 's/^ *> .*[^ ] \{2,\}\(psk\|open\|8021x\|wep\)\( .*\)\{0,1\}$/\1/p')
+if [ -z "$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null)" ] ||
+   [ -z "$(ip -4 route show default dev "$dev" 2>/dev/null)" ]; then
+	case $icon in  # md-wifi_strength_N → md-wifi_strength_N_alert (next codepoint)
+	*250) icon='\363\260\244\251' ;; *245) icon='\363\260\244\246' ;;
+	*242) icon='\363\260\244\243' ;; *237) icon='\363\260\244\240' ;;
+	esac
+elif [ "$sec" = open ] || [ "$sec" = wep ]; then
+	case $icon in  # md-wifi_strength_N → md-wifi_strength_N_lock_open (U+F16CB–F16CE)
+	*250) icon='\363\261\233\216' ;; *245) icon='\363\261\233\215' ;;
+	*242) icon='\363\261\233\214' ;; *237) icon='\363\261\233\213' ;;
+	esac
+fi
+[ -e "$show" ] && printf "$icon"' %s\n' "$ssid" || printf "$icon"'\n'

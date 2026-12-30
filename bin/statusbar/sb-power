@@ -1,0 +1,19 @@
+#!/bin/sh
+
+confirm() { [ "$(printf 'no\nyes\n' | dmenu -i -l 2 -c -p "$1?")" = yes ]; }
+
+case $BLOCK_BUTTON in
+	1)
+		choice=$(printf '󰌾 Lock\n󰒲 Sleep\n󰜉 Reboot\n󰐥 Shutdown' | dmenu -i -l 4 -c -p 'Power:')
+		case "${choice#* }" in
+			# xss-lock starts slock: the zzz suspend hook counts only that one as
+			# locked. No xss-lock: a bare activate only blanks, so run slock itself.
+			Lock)     if pgrep -u "$(id -u)" -x xss-lock >/dev/null; then xset s activate; else slock; fi ;;
+			Sleep)    doas zzz ;;
+			Reboot)   confirm reboot && doas reboot ;;
+			Shutdown) confirm poweroff && doas poweroff ;;
+		esac
+		;;
+esac
+
+printf '\n'

@@ -1,0 +1,31 @@
+#!/bin/sh
+# Bluetooth: hidden without an adapter. md-bluetooth_off when off, md-bluetooth when on,
+# md-bluetooth_connect with a device connected (the count only while toggled, R).
+# L dmenu-bluetooth, M details note (battery, codec per device), shift+L radio on/off
+# (remembered like dmenu-bluetooth's power item).
+show=${XDG_RUNTIME_DIR:?}/sbar/show-bluetooth   # R toggles the value (reset at login)
+toggle() { if [ -e "$show" ]; then rm -f "$show"; else mkdir -p "${show%/*}" && : > "$show"; fi; }
+
+command -v bluetoothctl >/dev/null || exit 0
+show_=$(bluetoothctl show 2>/dev/null) || exit 0
+printf '%s' "$show_" | grep -q Powered || exit 0
+
+case $BLOCK_BUTTON in
+	1)	setsid -f dmenu-bluetooth >/dev/null 2>&1 ;;
+	2)	dmenu-bluetooth details ;;
+	6)	if printf '%s' "$show_" | grep -q 'Powered: yes'; then v=off; else v=on; fi
+		bluetoothctl power $v >/dev/null 2>&1
+		d=${XDG_STATE_HOME:-$HOME/.local/state}/bluetooth
+		mkdir -p "$d" && printf '%s\n' "$v" > "$d/power"   # .xinitrc re-applies it at login
+		notify-send -r 7331 bluetooth "powered $v"
+		exit 0 ;;
+	3)	toggle ;;
+esac
+
+printf '%s' "$show_" | grep -q 'Powered: yes' || { printf '\363\260\202\262\n'; exit 0; }
+n=$(bluetoothctl devices Connected 2>/dev/null | grep -c '^Device ')   # events streaming in during the call also print here
+if [ "$n" -gt 0 ]; then
+	[ -e "$show" ] && printf '\363\260\202\261 %s\n' "$n" || printf '\363\260\202\261\n'
+else
+	printf '\363\260\202\257\n'
+fi

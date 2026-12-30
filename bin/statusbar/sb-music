@@ -1,0 +1,117 @@
+#!/bin/sh
+# Music (MPRIS via playerctl): hidden while no player runs. md-music_note while
+# playing, md-pause while paused; the title shows only while toggled (R).
+# L now-playing card (dunst, cover art), M play/pause, R toggle title,
+# scroll prev/next (debounced: a trackpad flick fires dozens of events),
+# shift+L pick the player to control: the rest pause, the pick plays.
+# 7/8 = prev/next from the dwm media keys (not debounced).
+rt=${XDG_RUNTIME_DIR:?}/sbar
+show=$rt/show-music
+pickf=$rt/player
+DEFAULT=${MUSIC_PLAYER:-playerctld,mpv,spotify,fuga,mpd,%any}  # playerctld: the most recently active player
+art_cache=${XDG_CACHE_HOME:-$HOME/.cache}/sbar/art
+
+player=$DEFAULT
+if [ -r "$pickf" ]; then
+	read -r picked < "$pickf"
+	playerctl -l 2>/dev/null | grep -qxF "$picked" && player=$picked
+fi
+p() { playerctl --player="$player" "$@" 2>/dev/null; }
+
+# art FILE for the current track: data: (mpv) / file:// / http(s) (spotify, fuga,
+# firefox) → a cached file. Firefox without art: a YouTube thumbnail from xesam:url.
+art() {
+	url=$(p metadata mpris:artUrl)
+	if [ -z "$url" ]; then
+		page=$(p metadata xesam:url)
+		id=$(printf '%s' "$page" | sed -n 's#.*youtube\.com/watch?.*v=\([A-Za-z0-9_-]\{11\}\).*#\1#p; s#.*youtu\.be/\([A-Za-z0-9_-]\{11\}\).*#\1#p' | head -1)
+		[ -n "$id" ] && url=https://i.ytimg.com/vi/$id/hqdefault.jpg
+	fi
+	[ -n "$url" ] || return 1
+	case $url in
+	file://*) f=$(printf '%b' "$(printf '%s' "${url#file://}" | sed 's/%/\\x/g')"); [ -r "$f" ] && echo "$f" ;;
+	*)
+		mkdir -p "$art_cache" || return 1
+		f=$art_cache/$(printf '%s' "$url" | cksum | cut -d' ' -f1)
+		if [ ! -s "$f" ]; then
+			case $url in
+			data:*) printf '%s' "${url#*,}" | base64 -d > "$f.tmp" 2>/dev/null ;;
+			http*) curl -sfL --max-time 5 -o "$f.tmp" "$url" ;;
+			*) return 1 ;;
+			esac && mv -f "$f.tmp" "$f" || { rm -f "$f.tmp"; return 1; }
+		fi
+		echo "$f" ;;
+	esac
+}
+
+esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }   # dunst body is pango markup
+
+card() {
+	title=$(p metadata xesam:title | esc)
+	artist=$(p metadata xesam:artist | esc)
+	album=$(p metadata xesam:album | esc)
+	[ -n "$title$artist" ] || return
+	i=$(art) || i=
+	notify-send -a sbar-music -r 7334 ${i:+-i "$i"} "${title:-?}" "$artist${album:+
+<i>$album</i>}"
+}
+
+scroll() {  # scroll prev|next — one change per 600 ms burst
+	now=$(date +%s%3N)
+	last=0; [ -r "$rt/music-scroll" ] && read -r last < "$rt/music-scroll"
+	[ $((now - last)) -lt 600 ] && return
+	mkdir -p "$rt" && echo "$now" > "$rt/music-scroll"
+	p "$1" >/dev/null
+}
+
+pick() {
+	list=$(playerctl -l 2>/dev/null) || return
+	[ -n "$list" ] || return
+	line=$(for i in $list; do
+		printf '%s  [%s] %s\n' "$i" "$(playerctl -p "$i" status 2>/dev/null)" \
+			"$(playerctl -p "$i" metadata --format '{{ artist }} - {{ title }}' 2>/dev/null | cut -c1-60)"
+	done | menu -i -c -l 8 -p 'player') || return
+	sel=${line%%  *}
+	[ -n "$sel" ] || return
+	for i in $list; do
+		[ "$i" = "$sel" ] || playerctl -p "$i" pause >/dev/null 2>&1
+	done
+	playerctl -p "$sel" play >/dev/null 2>&1
+	mkdir -p "$rt" && echo "$sel" > "$pickf"
+}
+
+case $BLOCK_BUTTON in
+	1) card ;;
+	2) p play-pause >/dev/null ;;
+	3) if [ -e "$show" ]; then rm -f "$show"; else mkdir -p "$rt" && : > "$show"; fi ;;
+	4) scroll previous ;;
+	5) scroll next ;;
+	6) pick ;;
+	7) p previous >/dev/null ;;   # media keys (dwm): one press = one track, no debounce
+	8) p next >/dev/null ;;
+esac
+
+status=$(p status) || exit 0
+case "$status" in
+	Playing) icon='\363\260\216\207' ;;   # md-music_note
+	Paused)  icon='\363\260\217\244' ;;   # md-pause
+	*) exit 0 ;;
+esac
+[ -e "$show" ] || { printf "$icon"'\n'; exit 0; }
+
+track=$(p metadata --format '{{ artist }} - {{ title }}')
+[ -n "$track" ] || track=$(p metadata --format '{{ title }}')
+
+# Strip glyphs that crash dwm's libXft status-bar rendering (color/BGRA emoji,
+# astral-plane symbols, control chars) and truncate by CODEPOINT — a byte cut
+# here (old awk substr) can split a multibyte char into invalid UTF-8, which
+# also trips dwm. Belt to the dwm-fonts fix; this shields the running session.
+track=$(printf '%s' "$track" | perl -CSD -ne '
+	s/[\x{200D}\x{FE00}-\x{FE0F}]//g;              # ZWJ + variation selectors
+	s/[\x{10000}-\x{10FFFF}]//g;                   # astral plane
+	s/[^\p{L}\p{M}\p{N}\p{P}\p{Sm}\p{Sc}\p{Zs}]//g; # whitelist: no So/Sk/C
+	chomp;
+	my $t = (length > 50) ? substr($_,0,47)."..." : $_;
+	print $t;
+')
+printf "$icon"' %s\n' "$track"

@@ -1,0 +1,39 @@
+#!/bin/sh
+# dmenu-cliphist — pick a past clip. Text rows come from cliphist-watch's
+# history; an "images…" row opens the clipped PNGs in nsxiv's thumbnail
+# view: mark one (m) and quit (q) to put it back on the clipboard.
+
+dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+hist="$dir/cliphist"
+imgdir="$dir/cliphist-img"
+
+nimg=$(ls "$imgdir"/*.png 2>/dev/null | wc -l)
+[ -s "$hist" ] || [ "$nimg" -gt 0 ] || { notify-send "clipboard" "history is empty"; exit 0; }
+
+choice=$(
+	{
+		[ "$nimg" -gt 0 ] && printf '󰋹 [images] %s clip(s) → nsxiv: m = mark, q = copy\n' "$nimg"
+		awk -F '\t' '{print NR ": " $1}' "$hist"
+	} | menu -i -c -l 20 -p "clipboard"
+) || exit 0
+
+case "$choice" in
+	*"[images]"*)
+		pick=$(ls -t "$imgdir"/*.png | xargs nsxiv -t -o -N clipboard 2>/dev/null | head -1)
+		[ -n "$pick" ] || exit 0
+		xclip -selection clipboard -t image/png -i "$pick"
+		notify-send -i "$pick" "clipboard" "image copied"
+		exit 0
+		;;
+esac
+
+n=${choice%%:*}
+[ -n "$n" ] || exit 0
+
+enc=$(awk -F '\t' -v n="$n" 'NR == n { print $2; exit }' "$hist")
+[ -n "$enc" ] || exit 1
+
+printf '%s' "$enc" | base64 -d | xclip -selection clipboard
+printf '%s' "$enc" | base64 -d | xclip -selection primary
+
+notify-send "clipboard" "Copied history item #$n"

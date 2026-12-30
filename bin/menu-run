@@ -1,0 +1,3 @@
+#!/bin/sh
+# App launcher shim.
+exec dmenu_run "$@"

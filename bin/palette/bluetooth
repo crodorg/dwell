@@ -1,0 +1,3 @@
+#!/bin/sh
+# label: 󰂯 bluetooth 󰅂
+exec "$HOME/.local/bin/dmenu-bluetooth"

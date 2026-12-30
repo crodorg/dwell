@@ -1,0 +1,17 @@
+#!/bin/sh
+
+case $BLOCK_BUTTON in
+	1)	# today in reverse theme colors (cal only highlights on a tty); cells are 3 wide
+		notify-send "Calendar" "$(cal | awk -v d="$(date +%-d)" -v a="${ACCENT:-#8ec07c}" -v b="${BG:-#1d2021}" '
+			NR > 2 { o = ""
+				for (i = 1; i <= length($0); i += 3) {
+					c = substr($0, i, 2)
+					if (c ~ /[0-9]/ && c + 0 == d) c = "<span background=\"" a "\" foreground=\"" b "\"><b>" c "</b></span>"
+					o = o c substr($0, i + 2, 1)
+				}
+				$0 = o }
+			1')" ;;
+	3) notify-send "Today" "$(remind -q "$HOME/.reminders" 2>&1 | sed '/^ *$/d')" ;;
+esac
+
+date '+%a %-I:%M%P'   # Fri 11:11pm (dwm centers it)

@@ -1,0 +1,52 @@
+#!/bin/sh
+# dmenu-launcher [DIR] — Alt+p hub. Walks a palette directory: each executable
+# is an entry named by its "# label:" line (fallback: basename); a subdirectory
+# is a submenu shown as "name 󰅂". Add a command = drop a file, no edits here.
+# Entries sort by use: each pick (a submenu too) is logged, and the entries
+# picked most in the last 500 picks come first; ties sort A–Z by the label text
+# after its glyph. The root menu shows 10 rows (scroll or type for the rest).
+# A label that opens a second menu ends in " 󰅂"; "# host: NAME" shows an entry
+# on that hostname only; "# pin: top" lists an entry above the rest.
+
+root=${1:-$HOME/.local/bin/palette}
+log=${XDG_STATE_HOME:-$HOME/.local/state}/dmenu-launcher/picks
+tab=$(printf '\t')
+dir=$root
+
+while [ -d "$dir" ]; do
+	[ "$dir" = "$root" ] && lines=10 || lines=24
+	rows=$(
+		for f in "$dir"/*; do
+			[ -e "$f" ] || continue
+			name=$(basename "$f")
+			case "$name" in README|*.bak) continue ;; esac
+			pin=
+			if [ -d "$f" ]; then
+				label=$(sed -n '1,5{s/^# label:[[:space:]]*//p;}' "$f/README" 2>/dev/null | head -n 1)
+				label="${label:-$name} 󰅂"
+			elif [ -x "$f" ]; then
+				label=$(sed -n '2,5{s/^# label:[[:space:]]*//p;}' "$f" | head -n 1)
+				host=$(sed -n '2,5{s/^# host:[[:space:]]*//p;}' "$f" | head -n 1)
+				[ -z "$host" ] || [ "$host" = "$(hostname)" ] || continue
+				pin=$(sed -n '2,5{s/^# pin:[[:space:]]*//p;}' "$f" | head -n 1)
+				label=${label:-$name}
+			else
+				continue
+			fi
+			key=${label#* }
+			[ "$pin" = top ] && rank=0 || rank=1
+			printf '%s\t%s\t%s\t%s\t%s\n' "$rank" "${f#"$root"/}" "${key% 󰅂}" "$label" "$f"
+		done | awk -F "$tab" -v OFS="$tab" -v lf="$log" '
+			BEGIN { while ((getline l < lf) > 0) n[l]++ }
+			{ $2 = n[$2] + 0; print }' |
+		sort -t "$tab" -k1,1n -k2,2nr -k3,3f | cut -f4-
+	)
+	[ -n "$rows" ] || exit 1
+
+	pick=$(printf '%s\n' "$rows" | cut -f1 | menu -i -c -l "$lines" -p launch) || exit 0
+	dir=$(printf '%s\n' "$rows" | awk -F'\t' -v p="$pick" '$1 == p { print $2; exit }')
+	[ -n "$dir" ] || exit 0
+	mkdir -p "${log%/*}"
+	{ tail -n 499 "$log" 2>/dev/null; printf '%s\n' "${dir#"$root"/}"; } >"$log.tmp" && mv "$log.tmp" "$log"
+done
+exec "$dir"

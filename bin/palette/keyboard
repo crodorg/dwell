@@ -1,0 +1,3 @@
+#!/bin/sh
+# label: 󰌌 keyboard
+exec "$HOME/.local/bin/kb-toggle"

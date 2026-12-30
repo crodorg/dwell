@@ -1,0 +1,49 @@
+#!/bin/sh
+
+# Sinks that only feed an EQ filter-chain (its "*.out" stream targets them) are hidden:
+# pick the EQ sink instead, never the raw device behind it.
+# With 2+ bluetooth sinks, "All Bluetooth" plays on all of them at once through a
+# combine sink (bt_all); picking any other sink removes bt_all.
+all='All Bluetooth'
+sinks=$(pactl -f json list sinks)
+eq_targets=$(pactl -f json list sink-inputs | jq -c '[.[] | select(.properties["node.name"] // "" | test("\\.out$")) | .sink]')
+bt=$(printf '%s\n' "$sinks" | jq -r '[.[] | select(.name | startswith("bluez_output")) | .name] | join(",")')
+
+unload_all() {  # every bt_all combine sink
+    pactl list short modules | awk '$2 == "module-combine-sink" && /sink_name=bt_all/ {print $1}' |
+        while read -r m; do pactl unload-module "$m"; done
+}
+
+# Create a list of sinks with pretty names
+options=$(printf '%s\n' "$sinks" | jq -r --argjson hide "$eq_targets" '.[] | select(.name != "bt_all") | select(.index as $i | $hide | index($i) | not) | .description')
+case $bt in *,*) options="$options
+$all" ;; esac
+
+# Let the user select a description
+selection=$(echo "$options" | menu -i -l 5 -c -p "Output:")
+
+if [ "$selection" = "$all" ]; then
+    pactl set-default-sink "${bt%%,*}"   # a bt_all being replaced falls back to bluetooth, not the speakers
+    unload_all
+    pactl load-module module-combine-sink sink_name=bt_all \
+        sink_properties=device.description=All-Bluetooth slaves="$bt" \
+        latency_compensate=true >/dev/null &&
+        pactl set-default-sink bt_all || { notify-send "Audio switch failed: $all"; exit 1; }
+    # app streams only: a client-less input is a filter's or bt_all's own output
+    pactl list short sink-inputs | awk '$3 != "-" {print $1}' |
+        while read -r s; do pactl move-sink-input "$s" bt_all; done
+    devs=$(printf '%s\n' "$sinks" | jq -r '[.[] | select(.name | startswith("bluez_output")) |
+        "\(.description) (\(.properties["api.bluez5.codec"] // "?") \(.sample_specification | split(" ")[2] | sub("Hz$"; " Hz")))"] | join(" + ")')
+    notify-send "Audio switched to: $all" "$devs"
+    exit 0
+fi
+
+# Extract the corresponding sink name
+sink_name=$(printf '%s\n' "$sinks" | jq -r --arg sink_pretty_name "$selection" '.[] | select(.description == $sink_pretty_name) | .name')
+
+# Set the selected sink as default
+if [ -n "$sink_name" ]; then
+    pactl set-default-sink "$sink_name" && unload_all && notify-send "Audio switched to: $selection"
+else
+    notify-send "Audio switch failed"
+fi

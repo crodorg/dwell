@@ -1,0 +1,174 @@
+#!/bin/sh
+# dmenu-bluetooth — one list of known + detected devices: col1 ● connected, col2 ✓ paired / + new.
+# Enter toggles connect; a new device is paired + trusted + connected. An audio device
+# becomes the default sink. Connected rows show the battery when the device reports one.
+# `manage…` → forget / autoconnect (bluez trust) / info. dunst notifications.
+# `dmenu-bluetooth details` = one note on every connected device (sb-bluetooth M).
+# The menu opens at once (dmenu -S): the scan runs while it is open and appends found devices.
+# .xinitrc re-applies the remembered power state at login (bluez AutoEnable powers on at boot).
+command -v bluetoothctl >/dev/null || { notify-send bluetooth "bluez not installed"; exit 0; }
+bluetoothctl show 2>/dev/null | grep -q Powered || { notify-send bluetooth "no adapter"; exit 0; }
+
+note() { notify-send -r 7331 bluetooth "$*"; }              # one bubble, replaced in place
+bt() { bluetoothctl "$@" >/dev/null 2>&1; }
+info() { bluetoothctl info "$1" 2>/dev/null; }
+macs() { bluetoothctl devices "$@" 2>/dev/null | cut -d' ' -f2; }   # devices [Paired|Connected|Trusted]
+has() { printf '%s\n' "$2" | grep -qxF "$1"; }
+mac_of() { m=${1##*[}; printf '%s' "${m%%]*}"; }
+name_of() { printf '%s' "$1" | sed 's/^ \{0,1\}[^ ]* //; s/  \[.*//'; }   # dash ? is one byte, not one char
+m() { menu -i -c -l 14 "$@"; }
+bt_state() { d=${XDG_STATE_HOME:-$HOME/.local/state}/bluetooth; mkdir -p "$d" && printf '%s\n' "$1" > "$d/power"; }
+row() {  # mac name → "sortkey<TAB>line"; needs $conn $paired
+	if has "$1" "$paired"; then k="✓"
+	else  # nameless BLE beacon: bluez aliases it to the MAC with dashes
+		case $2 in "" | "$(printf '%s' "$1" | tr : -)") return 1 ;; esac
+		k="+"
+	fi
+	b=
+	if has "$1" "$conn"; then
+		c="●"; b=$(batt "$1")
+		[ -n "$b" ] && b=$(printf '  \363\260\201\271 %s%%' "$b")   # md-battery
+	else c=" "
+	fi
+	printf '%s%s\t%s%s %s  [%s]%s\n' "$c" "$k" "$c" "$k" "${2:-$1}" "$1" "$b"
+}
+batt() { info "$1" | sed -n 's/^\tBattery Percentage: .*(\([0-9]*\))$/\1/p'; }
+
+rows() {  # sorted: connected, paired, new
+	conn=$(macs Connected); paired=$(macs Paired)
+	bluetoothctl devices 2>/dev/null | while read -r _ mac name; do row "$mac" "$name"; done |
+		sort -s -t"$(printf '\t')" -k1,1r | cut -f2-
+}
+
+produce() {  # menu input: cached devices + actions now, then what a 30 s scan finds
+	rows
+	printf '%s\n' "↻ rescan" "⋯ manage devices…" "⏻ power off"
+	bluetoothctl --timeout 30 scan on >/dev/null 2>&1 &
+	shown=$(bluetoothctl devices 2>/dev/null)  # whole lines: a beacon that gains a name is new
+	i=0
+	while [ $i -lt 30 ]; do
+		sleep 1; i=$((i + 1))
+		now=$(bluetoothctl devices 2>/dev/null); conn=$(macs Connected); paired=$(macs Paired)
+		while read -r d mac name; do
+			[ -n "$d" ] || continue
+			has "$d $mac${name:+ $name}" "$shown" && continue
+			r=$(row "$mac" "$name") || continue
+			printf '%s\n' "${r#*	}"
+			shown="$shown
+$d $mac${name:+ $name}"
+		done <<-EOF
+		$now
+		EOF
+	done
+}
+[ "$1" = produce ] && { produce; exit 0; }
+
+# audio device → default sink once pipewire exposes it
+audio_switch() {  # mac name
+	info "$1" | grep -q "UUID: Audio Sink" || return 0
+	id=$(printf '%s' "$1" | tr : _); i=0
+	while [ $i -lt 40 ]; do
+		sink=$(pactl list short sinks 2>/dev/null | awk -v p="bluez_output.$id" '$2 ~ "^"p {print $2; exit}')
+		[ -n "$sink" ] && break
+		sleep 0.25; i=$((i + 1))
+	done
+	[ -n "$sink" ] || { note "$2 connected, but no audio sink appeared"; return 1; }
+	pactl set-default-sink "$sink"
+	# app streams only: a client-less input is a filter's own output (speakers_eq.out)
+	pactl list short sink-inputs 2>/dev/null | awk '$3 != "-" {print $1}' |
+		while read -r s; do pactl move-sink-input "$s" "$sink"; done
+	note "audio → $2"
+}
+
+connect() {  # mac name
+	if ! has "$1" "$(macs Paired)"; then
+		note "pairing $2…"
+		bluetoothctl --agent NoInputNoOutput --timeout 25 pair "$1" >/dev/null 2>&1
+		info "$1" | grep -q "Paired: yes" || { note "pairing failed: $2"; return 1; }
+		bt trust "$1"
+	fi
+	note "connecting $2…"
+	bt connect "$1"
+	info "$1" | grep -q "Connected: yes" || { note "connect failed: $2"; return 1; }
+	audio_switch "$1" "$2" || note "connected $2"
+}
+
+disconnect() { bt disconnect "$1" && note "disconnected $2" || note "disconnect failed: $2"; }
+
+codec() {  # mac → active pipewire profile, e.g. "A2DP Sink · SBC"; nothing when off/non-audio
+	pactl list cards 2>/dev/null | awk -v c="bluez_card.$(printf '%s' "$1" | tr : _)" '
+		$1 == "Name:" { on = ($2 == c) }
+		on && /^\t\t[^ \t]+: / { k = $1; sub(/:$/, "", k); d[k] = $0 }
+		on && /Active Profile:/ { print d[$3]; exit }' |
+		sed -n 's/^[^(]*(\([^)]*\)).*/\1/; s/, codec / · /p'
+}
+
+v() { printf '%s\n' "$inf" | sed -n "s/^\t$1: //p"; }   # a field of $inf (bluetoothctl info)
+dev_detail() {  # mac → note lines: name (kind) / battery · autoconnect [· signal] / codec
+	inf=$(info "$1")
+	case $(v Icon) in
+		audio-headset | audio-headphones) kind=headphones ;;
+		audio-card) kind=audio ;;
+		input-keyboard) kind=keyboard ;; input-mouse) kind=mouse ;; input-gaming) kind=gamepad ;;
+		phone) kind=phone ;; computer) kind=computer ;; "") kind=device ;; *) kind=$(v Icon) ;;
+	esac
+	b=$(v 'Battery Percentage' | sed 's/.*(\([0-9]*\))/\1%/')
+	r=$(v RSSI | sed 's/.*(\(-*[0-9]*\))/\1/')   # set only while a scan sees the device
+	[ "$(v Trusted)" = yes ] && t=on || t=off
+	c=$(codec "$1")
+	printf '%s (%s)\nbattery %s · autoconnect %s%s%s\n' "$(v Alias)" "$kind" "${b:-n/a}" "$t" \
+		"${r:+ · signal $r dBm}" "${c:+
+$c}"
+}
+
+details() {  # one note: every connected device, or the powered/paired state
+	bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' || { note "powered off"; return; }
+	body=
+	for mac in $(macs Connected); do
+		body="$body${body:+
+
+}$(dev_detail "$mac")"
+	done
+	note "${body:-no device connected
+$(macs Paired | grep -c .) paired}"
+}
+
+manage() {
+	pick=$(rows | m -p manage) || return
+	mac=$(mac_of "$pick"); name=$(name_of "$pick")
+	case "$pick" in "●"*) c="disconnect" ;; *) c="connect" ;; esac
+	info "$mac" | grep -q "Trusted: yes" && t="autoconnect: on → turn off" || t="autoconnect: off → turn on"
+	act=$(printf '%s\n%s\n%s\n%s\n' "$c" "$t" "forget" "info" | m -p "$name") || return
+	case "$act" in
+		connect)    connect "$mac" "$name" ;;
+		disconnect) disconnect "$mac" "$name" ;;
+		*"turn on")  bt trust "$mac"   && note "$name: autoconnect on"  || note "failed" ;;
+		*"turn off") bt untrust "$mac" && note "$name: autoconnect off" || note "failed" ;;
+		forget)     bt remove "$mac"  && note "forgot $name" || note "forget failed: $name" ;;
+		info)       note "$(dev_detail "$mac")" ;;
+	esac
+}
+
+[ "$1" = details ] && { details; exit 0; }
+
+powered=$(bluetoothctl show | sed -n 's/.*Powered: //p')
+if [ "$powered" = yes ]; then
+	# producer in its own session: killing the group on pick ends the scan at once
+	fifo=${XDG_RUNTIME_DIR:?}/dmenu-bluetooth.$$
+	mkfifo "$fifo" || exit 1
+	setsid "$0" produce > "$fifo" & pp=$!
+	pick=$(m -S -p bluetooth < "$fifo"); rc=$?
+	kill -- "-$pp" 2>/dev/null; rm -f "$fifo"
+	[ "$rc" = 0 ] || exit 0
+else
+	pick=$(echo "⏻ power on" | m -p bluetooth) || exit 0
+fi
+case "$pick" in
+	*"power on")  bt power on;  bt_state on;  note "powered on";  exec "$0" ;;
+	*"power off") bt power off; bt_state off; note "powered off" ;;
+	*"rescan"*)   exec "$0" ;;
+	*"manage"*)   manage ;;
+	"●"*) disconnect "$(mac_of "$pick")" "$(name_of "$pick")" ;;
+	*)    connect    "$(mac_of "$pick")" "$(name_of "$pick")" ;;
+esac
+sbar refresh bluetooth 2>/dev/null

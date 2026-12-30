@@ -1,0 +1,66 @@
+#!/bin/sh
+
+open_term() { tmux-open "$1" "$@" >/dev/null 2>&1; }   # a window in tmux `main`
+show=${XDG_RUNTIME_DIR:?}/sbar/show-stats   # R toggles the numbers (reset at login)
+
+# first temperature field on a line, as an integer ("+43.8°C" / "+43.8 C" -> 43)
+temp_field='
+function tempval(   i) {
+	for (i = 1; i <= NF; i++)
+		if ($i ~ /^\+?[0-9]+(\.[0-9]+)?(°C|C)?$/ && ($i ~ /C$/ || $(i+1) == "C")) {
+			gsub(/^\+/, "", $i); sub(/[°C]+$/, "", $i); sub(/\..*/, "", $i)
+			return $i
+		}
+	return ""
+}'
+
+# CPU: best-ranked sensor across the whole output, not the first hit
+# (a wifi card can put a temp1: line before k10temp's Tctl:)
+cpu_temp() {
+	sensors 2>/dev/null | awk "$temp_field"'
+	/^(Tctl|Tdie):/            { r = 1 } /^(Package id 0|Core 0):/ { r = 2 }
+	/^(CPU|CPU Temperature):/  { r = 3 } /^temp1:/                { r = 4 }
+	r { v = tempval(); if (v != "" && (best == 0 || r < best)) { best = r; out = v }; r = 0 }
+	END { if (out != "") print out }'
+}
+
+# GPU: discrete NVIDIA only; an iGPU shares the CPU die, so no second reading
+gpu_temp() {
+	command -v nvidia-smi >/dev/null 2>&1 || return 0
+	nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null | awk 'NR==1 && /^[0-9]+$/ {print int($1)}'
+}
+
+mem_use() {
+	free -m 2>/dev/null | awk '/^Mem:/ {printf "%.1f", $3/1024}'
+}
+
+case $BLOCK_BUTTON in
+	1) open_term htop ;;
+	2) notify-send "CPU / memory hogs" "$(ps -eo comm,%cpu --sort=-%cpu | head -6)
+
+$(ps -eo comm,%mem --sort=-%mem | head -6)" ;;
+	3) if [ -e "$show" ]; then rm -f "$show"; else mkdir -p "${show%/*}" && : > "$show"; fi ;;
+esac
+
+CPU_TEMP=$(cpu_temp)
+GPU_TEMP=$(gpu_temp)
+MEM=$(mem_use)
+
+[ -n "$CPU_TEMP" ] || CPU_TEMP="?"
+[ -n "$MEM" ] || MEM="?"
+
+# fa-thermometer empty/quarter/half/three_quarters/full by CPU temp
+t=${CPU_TEMP%%.*}; case $t in ''|*[!0-9]*) t=0 ;; esac
+if   [ "$t" -lt 50 ]; then icon='\357\213\213'
+elif [ "$t" -lt 65 ]; then icon='\357\213\212'
+elif [ "$t" -lt 75 ]; then icon='\357\213\211'
+elif [ "$t" -lt 85 ]; then icon='\357\213\210'
+else                      icon='\357\213\207'
+fi
+if [ ! -e "$show" ]; then
+	printf "$icon"'\n'
+elif [ -n "$GPU_TEMP" ]; then
+	printf "$icon"' %s/%s° %sG\n' "$GPU_TEMP" "$CPU_TEMP" "$MEM"
+else
+	printf "$icon"' %s° %sG\n' "$CPU_TEMP" "$MEM"
+fi

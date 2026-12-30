@@ -1,0 +1,21 @@
+#!/bin/sh
+# qr [-o FILE] [TEXT...] — show TEXT as a QR code (for the phone camera).
+# No TEXT: stdin when piped, else the clipboard. -o FILE: write the PNG, show nothing.
+# The PNG may hold a wifi passphrase: it lives in $XDG_RUNTIME_DIR and goes when nsxiv closes.
+out=
+[ "$1" = -o ] && { out=$2; shift 2; }
+if [ $# -gt 0 ]; then
+	text=$*
+elif [ ! -t 0 ]; then
+	text=$(cat)
+fi
+[ -n "$text" ] || text=$(xclip -o -selection clipboard 2>/dev/null)
+[ -n "$text" ] || { notify-send -u low qr "nothing to encode"; exit 1; }
+
+png=${out:-${XDG_RUNTIME_DIR:?}/qr-$$.png}
+if ! printf '%s' "$text" | qrencode -s 10 -m 2 -o "$png" 2>/dev/null; then
+	notify-send -u low qr "qrencode failed (text too long?)"; exit 1
+fi
+[ -n "$out" ] && exit 0
+trap 'rm -f "$png"' EXIT INT TERM
+nsxiv -b "$png"

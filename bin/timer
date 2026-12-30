@@ -1,0 +1,70 @@
+#!/bin/sh
+# timer [cancel] — countdown in the bar; run again while it rings to silence it
+
+TIMER_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/timer"
+MPV_PID_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/timer-mpv-pid"
+SIG=14
+
+_kill_alert() {
+	[ -f "$MPV_PID_FILE" ] && kill "$(cat "$MPV_PID_FILE")" 2>/dev/null
+	rm -f "$MPV_PID_FILE"
+}
+
+_dismiss() {
+	_kill_alert
+	rm -f "$TIMER_FILE"
+	sbar refresh timer 2>/dev/null
+}
+
+case "${1:-}" in
+	cancel|stop|dismiss|off)
+		_dismiss
+		exit 0
+		;;
+esac
+
+# a timer is running or ringing: offer to dismiss it first
+if [ -f "$TIMER_FILE" ]; then
+	if [ "$(cat "$TIMER_FILE")" = DONE ]; then
+		_dismiss; notify-send "timer" "alarm dismissed"; exit 0
+	fi
+	case "$(printf 'cancel running timer\nnew timer\n' | menu -c -l 2 -p timer)" in
+		"cancel running timer") _dismiss; notify-send "timer" "cancelled"; exit 0 ;;
+		"new timer") ;;
+		*) exit 0 ;;
+	esac
+fi
+
+input=$(printf '' | menu -c -p 'Timer (h:m:s):')
+[ -z "$input" ] && exit 0
+
+# Parse h:m:s, m:s, :s, or bare m
+case "$input" in
+	*[!0-9:]*) exit 1 ;;
+esac
+
+_parse_seconds() {
+	_in="$1"
+	case "$_in" in
+		*:*:*)
+			h="${_in%%:*}"; _rest="${_in#*:}"
+			m="${_rest%%:*}"; s="${_rest#*:}"
+			;;
+		*:*)
+			h=0; m="${_in%%:*}"; s="${_in#*:}"
+			;;
+		*)
+			h=0; m="$_in"; s=0
+			;;
+	esac
+	h="${h:-0}"; m="${m:-0}"; s="${s:-0}"
+	printf '%s' "$(( h * 3600 + m * 60 + s ))"
+}
+
+secs=$(_parse_seconds "$input")
+[ "$secs" -eq 0 ] && exit 1
+
+_dismiss
+mkdir -p "${TIMER_FILE%/*}"
+printf '%s' "$(( $(date +%s) + secs ))" > "$TIMER_FILE"
+sbar refresh timer 2>/dev/null

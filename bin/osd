@@ -1,0 +1,5 @@
+#!/bin/sh
+# osd ICON LABEL PCT — one replaced dunst notification with a progress bar.
+# Used by volume. Styled by the [osd] rule in contrib/dunstrc.
+[ $# -eq 3 ] || { echo "usage: osd ICON LABEL PCT" >&2; exit 1; }
+exec dunstify -a osd -u low -r 9991 -h "int:value:$3" "$1 $2 $3%"

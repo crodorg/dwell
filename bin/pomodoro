@@ -1,0 +1,27 @@
+#!/bin/sh
+# pomodoro [stop] — start a 25/5 cycle; run again to stop it (toggle)
+
+POMO_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/pomodoro"
+WORK_SECS=1500
+BREAK_SECS=300
+
+case "${1:-}" in
+	stop|cancel|off)
+		rm -f "$POMO_FILE"
+		sbar refresh pomodoro 2>/dev/null
+		exit 0
+		;;
+esac
+
+# toggle: running again stops the current cycle
+if [ -f "$POMO_FILE" ]; then
+	rm -f "$POMO_FILE"
+	sbar refresh pomodoro 2>/dev/null
+	notify-send "pomodoro" "stopped"
+	exit 0
+fi
+
+mkdir -p "${POMO_FILE%/*}"
+printf 'WORK:%s' "$(( $(date +%s) + WORK_SECS ))" > "$POMO_FILE"
+sbar refresh pomodoro 2>/dev/null
+notify-send "pomodoro" "25 min of work started"

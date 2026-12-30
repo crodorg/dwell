@@ -1,0 +1,39 @@
+#!/bin/sh
+# Ethernet: the first wired port (en*/eth* with a device, not wireless); hidden without
+# one. Local state only, no internet probe (by choice), so
+# "router up, uplink down" does not show:
+#   md-ethernet            cable + IPv4 + default route
+#   md-lan_disconnect      cable, but no IPv4 or no default route (DHCP failed)
+#   md-ethernet_cable_off  no cable (or the port is down)
+# L details, R toggle the address.
+show=${XDG_RUNTIME_DIR:?}/sbar/show-eth   # R toggles the value (reset at login)
+toggle() { if [ -e "$show" ]; then rm -f "$show"; else mkdir -p "${show%/*}" && : > "$show"; fi; }
+
+dev=
+for d in /sys/class/net/en* /sys/class/net/eth*; do
+	[ -e "$d/device" ] && [ ! -e "$d/wireless" ] && [ ! -e "$d/phy80211" ] || continue
+	dev=${d##*/}
+	break
+done
+[ -n "$dev" ] || exit 0
+
+carrier=$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)  # EINVAL while the port is down
+ip4=$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4; exit}')
+gw=$(ip -4 route show default dev "$dev" 2>/dev/null | awk '{print $3; exit}')
+
+case $BLOCK_BUTTON in
+	1)	speed=$(cat "/sys/class/net/$dev/speed" 2>/dev/null)
+		[ "$carrier" = 1 ] && link="up${speed:+, $speed Mb/s}" || link="no cable"
+		notify-send -r 7335 "Ethernet $dev" "link: $link
+address: ${ip4:-none}
+gateway: ${gw:-none}" ;;
+	3)	toggle ;;
+esac
+
+if [ "$carrier" != 1 ]; then
+	printf '\363\260\210\202\n'; exit 0   # md-ethernet_cable_off
+fi
+if [ -n "$ip4" ] && [ -n "$gw" ]; then icon='\363\260\210\200'   # md-ethernet
+else icon='\363\260\214\231'                                      # md-lan_disconnect
+fi
+[ -e "$show" ] && printf "$icon"' %s\n' "${ip4%/*}" || printf "$icon"'\n'

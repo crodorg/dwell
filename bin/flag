@@ -1,0 +1,14 @@
+#!/bin/sh
+# flag set|clear|toggle|has|list NAME — on/off desktop states shown by sb-flags.
+# One empty file per flag in $XDG_RUNTIME_DIR/flags; every change pokes the bar.
+dir=${XDG_RUNTIME_DIR:?}/flags
+mkdir -p "$dir"
+refresh() { sbar refresh flags 2>/dev/null; }
+case "$1" in
+	set)    : > "$dir/$2"; refresh ;;
+	clear)  rm -f "$dir/$2"; refresh ;;
+	toggle) if [ -e "$dir/$2" ]; then rm -f "$dir/$2"; else : > "$dir/$2"; fi; refresh ;;
+	has)    [ -e "$dir/$2" ] ;;
+	list)   ls "$dir" 2>/dev/null ;;
+	*)      echo "usage: flag set|clear|toggle|has|list NAME" >&2; exit 2 ;;
+esac

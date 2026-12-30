@@ -1,0 +1,3 @@
+#!/bin/sh
+# label: 󰂛 do not disturb (on/off)
+exec "$HOME/.local/bin/dnd"

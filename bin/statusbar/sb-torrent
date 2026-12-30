@@ -1,0 +1,80 @@
+#!/bin/sh
+# sb-torrent — transmission torrents by state (Luke's sb-torrent, monochrome MDI),
+# plus the total download rate and the combined % done (by wanted size) while
+# something downloads.
+# Hidden while the daemon is down (`torrent start|stop`); a lone magnet while it
+# runs with no torrents. L tw in tmux `main`, M stop/start
+# the daemon, R list: done, ETA, status, name.
+
+tui=tw
+
+list() {  # transmission-remote -l, columns cut at the header's offsets
+	transmission-remote -l 2>/dev/null | awk '
+	NR == 1 { e = index($0, "ETA"); s = index($0, "Status"); n = index($0, "Name"); next }
+	/^Sum:/ { printf "sum\t%s\n", $NF; next }
+	{
+		eta = substr($0, e, 12); st = substr($0, s, n - s)
+		sub(/ +$/, "", eta); sub(/ +$/, "", st)
+		id = $1; sub(/\*$/, "", id)  # "4*": the torrent has an error
+		printf "t\t%s\t%s\t%s\t%s\t%s\n", $2, eta, st, id, substr($0, n)
+	}
+	END { if (!e) exit 1 }'  # no header: RPC failed
+}
+
+info() {  # transmission-remote -t all -i → "i ID PCT WANTED_BYTES"
+	transmission-remote -t all -i 2>/dev/null | awk '
+	/^  Id: / { id = $2; pct = "" }
+	/^  Percent Done: / { pct = $3; sub(/%$/, "", pct) }
+	/^  Total size: / && match($0, /\([0-9.]+ [kMGT]?B wanted\)/) {
+		split(substr($0, RSTART + 1, RLENGTH - 2), a, " ")
+		m = index("BkMGT", substr(a[2], 1, 1)) - 1  # transmission: 1 kB = 1000 B
+		if (pct != "") printf "i\t%s\t%s\t%.0f\n", id, pct, a[1] * 1000 ^ m
+	}'
+}
+
+case $BLOCK_BUTTON in
+1) tmux-open "$tui" "$tui" >/dev/null 2>&1 ;;
+2) setsid -f torrent toggle >/dev/null 2>&1 ;;  # the script refreshes the bar itself
+3) body=$(list | awk -F '\t' '$1 == "t" {
+	name = length($6) > 40 ? substr($6, 1, 39) "…" : $6
+	printf "%5s  %-8s %-11s %s\n", $2, $3, $4, name }')
+	notify-send "torrents" "${body:-none}
+L tw · M stop the daemon" ;;
+esac
+
+torrent status >/dev/null || exit 0
+out=$(list) || exit 1
+printf '%s\n%s\n' "$out" "$(info)" | awk -F '\t' \
+	-v g_stop="$(printf '\363\260\217\244')" \
+	-v g_idle="$(printf '\363\260\224\237')" \
+	-v g_up="$(printf '\363\260\225\222')" \
+	-v g_down="$(printf '\363\260\207\232')" \
+	-v g_done="$(printf '\363\260\204\254')" \
+	-v g_seed="$(printf '\363\260\271\246')" \
+	-v g_none="$(printf '\363\260\215\207')" \
+	-v sp="$(printf '\342\200\211')" '
+$1 == "sum" { rate = $2 + 0; next }
+$1 == "t" {
+	if ($4 ~ /Stopped/) c["stop"]++
+	else if ($4 ~ /Seeding/) c["seed"]++
+	else if ($2 == "100%") c["done"]++
+	else if ($4 ~ /Idle/) c["idle"]++
+	else if ($4 ~ /Uploading/) c["up"]++
+	else { c["down"]++; dl[$5] = 1 }
+}
+$1 == "i" && ($2 in dl) { want += $4; have += $3 * $4 }
+END {
+	split("stop idle up down done seed", k, " ")
+	g["stop"] = g_stop; g["idle"] = g_idle; g["up"] = g_up
+	g["down"] = g_down; g["done"] = g_done; g["seed"] = g_seed
+	for (i = 1; i <= 6; i++) {
+		if (!c[k[i]]) continue
+		s = g[k[i]] sp c[k[i]]  # thin space: apart, still one unit
+		if (k[i] == "down" && rate > 0)  # kB/s, transmission kB = 1000 B
+			s = s " " (rate >= 1000 ? sprintf("%.1fM", rate / 1000) : sprintf("%dK", rate))
+		if (k[i] == "down" && want > 0)
+			s = s " " sprintf("%d%%", have / want)
+		out = out (out == "" ? "" : " ") s
+	}
+	print out == "" ? g_none : out
+}'

@@ -1,0 +1,4 @@
+#!/bin/sh
+# label: 󱓞 programs 󰅂
+# pin: top
+exec menu-run

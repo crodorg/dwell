@@ -1,0 +1,38 @@
+#!/bin/sh
+# sbar pomodoro block — 25 min work / 5 min break cycle
+
+POMO_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/pomodoro"
+WORK_SECS=1500
+BREAK_SECS=300
+
+[ -f "$POMO_FILE" ] || exit 0
+
+if [ "$BLOCK_BUTTON" = "1" ]; then
+	rm -f "$POMO_FILE"
+	exit 0
+fi
+
+content=$(cat "$POMO_FILE")
+phase="${content%%:*}"
+end="${content#*:}"
+now=$(date +%s)
+remaining=$(( end - now ))
+
+case "$phase" in
+	WORK)
+		if [ "$remaining" -le 0 ]; then
+			printf 'BREAK:%s' "$(( now + BREAK_SECS ))" > "$POMO_FILE"
+			printf '  Do something fun for 5 minutes!'
+		else
+			printf '  %d:%02d' $(( remaining / 60 )) $(( remaining % 60 ))
+		fi
+		;;
+	BREAK)
+		if [ "$remaining" -le 0 ]; then
+			printf 'WORK:%s' "$(( now + WORK_SECS ))" > "$POMO_FILE"
+			printf '  25:00'
+		else
+			printf '  Do something fun for 5 minutes!'
+		fi
+		;;
+esac

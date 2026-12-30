@@ -1,0 +1,31 @@
+#!/bin/sh
+# sb-flags — one block for every on/off state. Glyph per state, space-separated,
+# empty when nothing is set (the bar hides it). Toggles are empty files in
+# $XDG_RUNTIME_DIR/flags (see `flag`): your script sets one, the bar shows it.
+# L clear a flag, R list them.
+dir=${XDG_RUNTIME_DIR:?}/flags
+
+case "$BLOCK_BUTTON" in
+	1)	f=$(ls "$dir" 2>/dev/null | menu -i -c -l 8 -p 'clear flag') && [ -n "$f" ] &&
+			case $f in dnd) dnd off ;; *) rm -f "$dir/$f" ;; esac ;;   # dnd: the dunst rule too
+	3)	notify-send "Flags" "$(ls "$dir" 2>/dev/null)" ;;
+esac
+
+out=""
+add() { out="$out${out:+ }$1"; }
+
+# wireguard
+[ "$(cat /sys/class/net/wg*/operstate 2>/dev/null)" = up ] && add ' VPN'
+# mic muted
+case "$(pactl get-source-mute @DEFAULT_SOURCE@ 2>/dev/null)" in *yes*) add '󰍭' ;; esac
+# toggles: one glyph for those known here, the name for the rest
+for f in "$dir"/*; do
+	[ -e "$f" ] || continue
+	case ${f##*/} in
+	dnd) add '󰂛' ;;
+	*)   add "${f##*/}" ;;
+	esac
+done
+
+[ -n "$out" ] && printf '%s\n' "$out"
+exit 0

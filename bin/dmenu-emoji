@@ -1,0 +1,9 @@
+#!/bin/sh
+# dmenu-emoji — pick an emoji (Alt+e); types it into the focused window and
+# copies it to the clipboard. Data: ~/.local/share/dwell/emoji.txt ("😀 grinning face").
+data="${XDG_DATA_HOME:-$HOME/.local/share}/dwell/emoji.txt"
+[ -r "$data" ] || { notify-send "dmenu-emoji" "missing $data"; exit 1; }
+pick=$(menu -i -c -l 15 -p emoji < "$data") || exit 0
+e=${pick%% *}
+printf '%s' "$e" | xclip -selection clipboard
+exec xdotool type --clearmodifiers "$e"

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Toggle between two keyboard layouts; poke the bar (kb block).
+a=us b=de
+setxkbmap -query | grep -q "^layout:.*$a" && setxkbmap $b || setxkbmap $a
+sbar refresh kb 2>/dev/null
+exit 0

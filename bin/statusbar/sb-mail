@@ -1,0 +1,45 @@
+#!/bin/sh
+# sb-mail — show unread mail count from all mbsync Maildirs
+# Auto-discovers accounts from isyncrc MaildirStore paths
+
+open_term() { tmux-open "$1" "$@" >/dev/null 2>&1; }   # a window in tmux `main`
+
+# Discover mail directories from isyncrc
+mail_dirs() {
+	awk '/^Path/ { gsub(/~/, ENVIRON["HOME"], $2); print $2 }' \
+		"${XDG_CONFIG_HOME:-$HOME/.config}/isyncrc" 2>/dev/null
+}
+
+count_unread() {
+	total=0
+	for dir in $(mail_dirs); do
+		n=$(find "${dir}INBOX/new" -type f 2>/dev/null | wc -l)
+		total=$((total + n))
+	done
+	printf '%d' "$total"
+}
+
+case $BLOCK_BUTTON in
+	1)
+		open_term "${MAILER:-aerc}"
+		;;
+	2)
+		# Middle click: sync all
+		mbsync -a -q &
+		;;
+	3)
+		# Right click: per-account breakdown
+		out=""
+		for dir in $(mail_dirs); do
+			name=$(basename "$(dirname "$dir")" 2>/dev/null)
+			[ "$name" = "mail" ] && name=$(basename "$dir")
+			n=$(find "${dir}INBOX/new" -type f 2>/dev/null | wc -l)
+			[ "$n" -gt 0 ] && out="${out}${name}: ${n}\n"
+		done
+		[ -n "$out" ] && notify-send "Unread Mail" "$(printf '%b' "$out")"
+		;;
+esac
+
+count=$(count_unread)
+[ "$count" -gt 0 ] || exit 0
+printf '\363\260\207\256 %s\n' "$count"  # md-email

@@ -1,0 +1,8 @@
+#!/bin/sh
+# mic-mute — toggle the default source; sb-flags shows 󰍭 while muted.
+pactl set-source-mute @DEFAULT_SOURCE@ toggle
+sbar refresh flags 2>/dev/null
+case "$(pactl get-source-mute @DEFAULT_SOURCE@)" in
+	*yes*) notify-send "mic" "muted" ;;
+	*)     notify-send "mic" "live" ;;
+esac
